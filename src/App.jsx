@@ -2010,7 +2010,10 @@ export default function BackOffice() {
   const [pnlDateFrom, setPnlDateFrom] = useState("");
   const [pnlDateTo, setPnlDateTo] = useState("");
   const [addInterestForm, setAddInterestForm] = useState({ clientId:"", yearMonth:"", amount:"", note:"", entryType:"interest" });
-  const [dailyInterestForm, setDailyInterestForm] = useState({clientId:"",capital:"",annualRate:""});
+  const interestTodayIST = () => new Intl.DateTimeFormat("en-CA", {timeZone:"Asia/Kolkata",year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date());
+  const emptyDailyInterestForm = () => ({clientId:"",capital:"",annualRate:"",effectiveFrom:interestTodayIST()});
+  const [dailyInterestForm, setDailyInterestForm] = useState(emptyDailyInterestForm);
+  const [dailyInterestEditClientId, setDailyInterestEditClientId] = useState("");
   const [dailyInterestSaving, setDailyInterestSaving] = useState(false);
   const [monthlySoftwareForm,setMonthlySoftwareForm]=useState({clientId:"",amount:""});
   const [monthlySoftwareSaving,setMonthlySoftwareSaving]=useState(false);
@@ -2088,16 +2091,22 @@ export default function BackOffice() {
   };
   const saveDailyInterestSetting = async () => {
     const capital=Number(dailyInterestForm.capital), annualRate=Number(dailyInterestForm.annualRate);
-    if (!dailyInterestForm.clientId || !(capital>0) || !(annualRate>0)) return notify("Select a trading client and enter valid capital and yearly rate","error");
+    if (!dailyInterestForm.clientId || !(capital>0) || !(annualRate>0) || !dailyInterestForm.effectiveFrom) return notify("Select a trading client, capital, yearly rate and effective-from date","error");
+    if (dailyInterestForm.effectiveFrom>interestTodayIST()) return notify("Effective-from date cannot be in the future","error");
     setDailyInterestSaving(true);
     try {
-      await withSync(()=>sb.rpc("save_daily_interest_setting",{p_user:auth.loginUser,p_password:auth.loginSecret,p_client_id:dailyInterestForm.clientId,p_capital:capital,p_annual_rate:annualRate}));
+      await withSync(()=>sb.rpc("save_daily_interest_setting",{p_user:auth.loginUser,p_password:auth.loginSecret,p_client_id:dailyInterestForm.clientId,p_capital:capital,p_annual_rate:annualRate,p_effective_from:dailyInterestForm.effectiveFrom}));
       const interest=await sb.select("interest","?order=created_at.asc");
       setState(s=>({...s,interest:Array.isArray(interest)?interest:s.interest}));
-      await refreshDailyInterestSettings(); setDailyInterestForm({clientId:"",capital:"",annualRate:""});
-      notify("Daily interest activated and today's interest added");
+      await refreshDailyInterestSettings(); setDailyInterestForm(emptyDailyInterestForm()); setDailyInterestEditClientId("");
+      notify(`Daily interest saved. Automatic entries from ${dailyInterestForm.effectiveFrom} through today were revised; manual entries were unchanged.`);
     } catch(error){notify(`Daily interest save failed: ${error.message}`,"error");} finally{setDailyInterestSaving(false);}
   };
+  const editDailyInterest = setting => {
+    setDailyInterestEditClientId(setting.clientId);
+    setDailyInterestForm({clientId:setting.clientId,capital:String(setting.capital),annualRate:String(setting.annualRate),effectiveFrom:interestTodayIST()});
+  };
+  const cancelDailyInterestEdit = () => { setDailyInterestEditClientId(""); setDailyInterestForm(emptyDailyInterestForm()); };
   const pauseDailyInterest = async clientId => {
     try { await withSync(()=>sb.rpc("pause_daily_interest_setting",{p_user:auth.loginUser,p_password:auth.loginSecret,p_client_id:clientId})); await refreshDailyInterestSettings(); notify("Daily interest stopped after today"); }
     catch(error){notify(`Could not stop daily interest: ${error.message}`,"error");}
@@ -5597,6 +5606,9 @@ export default function BackOffice() {
 
                           // Interest entries for this month (for delete)
                           const monthInterestEntries = (state.interest||[]).filter(i => i.clientId===client.id && i.yearMonth===m);
+                          const automaticDailyInterestEntries = monthInterestEntries.filter(i => String(i.id||"").startsWith("AUTOINT_"));
+                          const manualInterestEntries = monthInterestEntries.filter(i => !String(i.id||"").startsWith("AUTOINT_"));
+                          const automaticDailyInterestTotal = automaticDailyInterestEntries.reduce((sum,e)=>sum+(Number(e.amount)||0),0);
                           const monthAdjustmentEntries = (state.interest||[]).filter(i => i.clientId===client.id && i.yearMonth===m+"_PNL");
 
                           return (
@@ -5609,15 +5621,30 @@ export default function BackOffice() {
                                 − ₹{monthExpenses.toFixed(2)}
                               </td>
                               <td style={{ padding:"10px 12px" }}>
-                                <div style={{ display:"flex", alignItems:"center", gap:8, flexWrap:"wrap" }}>
+                                <div style={{ display:"flex", alignItems:"flex-start", gap:8, flexWrap:"wrap", maxWidth:360 }}>
                                   <span style={{ color:C.red }}>− ₹{monthInterest.toFixed(2)}</span>
-                                  {isAdmin && monthInterestEntries.map(e => (
+                                  {isAdmin && manualInterestEntries.map(e => (
                                     <span key={e.id} style={{ background:C.bg, border:`1px solid ${C.border}`, borderRadius:6, padding:"2px 8px", fontSize:11, color:C.muted, display:"inline-flex", alignItems:"center", gap:6 }}>
                                       {e.note || "Brokerage"}: ₹{e.amount}
                                       <button onClick={() => deleteInterest(e.id)}
                                         style={{ background:"none", border:"none", color:C.red, cursor:"pointer", fontSize:12, padding:0, lineHeight:1 }}>✕</button>
                                     </span>
                                   ))}
+                                  {isAdmin && automaticDailyInterestEntries.length>0 && (
+                                    <details style={{width:"100%",background:C.bg,border:`1px solid ${C.border}`,borderRadius:7,padding:"4px 8px",fontSize:11,color:C.muted}}>
+                                      <summary style={{cursor:"pointer",color:C.purple,fontWeight:700,listStylePosition:"inside"}}>
+                                        {automaticDailyInterestEntries.length} daily interest entries · ₹{automaticDailyInterestTotal.toFixed(2)}
+                                      </summary>
+                                      <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(190px,1fr))",gap:5,maxHeight:180,overflowY:"auto",marginTop:7,paddingRight:3}}>
+                                        {automaticDailyInterestEntries.map(e=>(
+                                          <span key={e.id} style={{background:"#0d1119",border:`1px solid ${C.border}`,borderRadius:5,padding:"4px 6px",fontSize:10,color:C.muted,display:"inline-flex",alignItems:"center",justifyContent:"space-between",gap:5}}>
+                                            <span>{e.note || "Daily interest"}: ₹{e.amount}</span>
+                                            <button onClick={()=>deleteInterest(e.id)} title="Delete this automatic entry" style={{background:"none",border:"none",color:C.red,cursor:"pointer",fontSize:11,padding:0,lineHeight:1}}>✕</button>
+                                          </span>
+                                        ))}
+                                      </div>
+                                    </details>
+                                  )}
                                 </div>
                               </td>
                               <td style={{ padding:"10px 12px", color:C.purple }}>− ₹{monthSoftware.toFixed(2)}</td>
@@ -5787,13 +5814,15 @@ export default function BackOffice() {
               <div><div style={{color:C.text,fontWeight:800,fontSize:15}}>Daily Interest Automation</div><div style={{color:C.muted,fontSize:11,marginTop:4}}>Trading accounts only · Daily amount = capital × yearly rate ÷ 100 ÷ 365 · Calendar days</div></div>
               {dailyInterestForm.capital&&dailyInterestForm.annualRate&&<div style={{color:C.purple,fontWeight:800}}>₹{calculateDailyInterest(dailyInterestForm.capital,dailyInterestForm.annualRate).toLocaleString("en-IN",{minimumFractionDigits:2,maximumFractionDigits:2})} / day</div>}
             </div>
-            <div style={{display:"grid",gridTemplateColumns:"2fr 1fr 1fr auto",gap:10,alignItems:"end"}}>
-              <div><label style={{color:C.muted,fontSize:11,display:"block",marginBottom:5}}>Trading Client</label><select value={dailyInterestForm.clientId} onChange={e=>setDailyInterestForm(s=>({...s,clientId:e.target.value}))} style={input}><option value="">Select client...</option>{state.clients.filter(c=>c.accountType==="trading").map(c=><option key={c.id} value={c.id}>{c.name} ({c.id})</option>)}</select></div>
+            {dailyInterestEditClientId&&<div style={{background:C.purple+"12",border:`1px solid ${C.purple}44`,borderRadius:8,padding:"8px 10px",marginBottom:10,color:C.purple,fontSize:12,fontWeight:700}}>Editing daily interest for {dailyInterestEditClientId}. Choose the exact date from which the revised capital/rate must apply.</div>}
+            <div style={{display:"grid",gridTemplateColumns:"minmax(210px,2fr) minmax(130px,1fr) minmax(120px,1fr) minmax(145px,1fr) auto",gap:10,alignItems:"end"}}>
+              <div><label style={{color:C.muted,fontSize:11,display:"block",marginBottom:5}}>Trading Client</label><select disabled={!!dailyInterestEditClientId} value={dailyInterestForm.clientId} onChange={e=>{const setting=(state.dailyInterestSettings||[]).find(s=>s.clientId===e.target.value&&s.active);setDailyInterestForm(s=>({...s,clientId:e.target.value,capital:setting?String(setting.capital):s.capital,annualRate:setting?String(setting.annualRate):s.annualRate}));}} style={{...input,opacity:dailyInterestEditClientId?.65:1}}><option value="">Select client...</option>{state.clients.filter(c=>c.accountType==="trading").map(c=><option key={c.id} value={c.id}>{c.name} ({c.id})</option>)}</select></div>
               <div><label style={{color:C.muted,fontSize:11,display:"block",marginBottom:5}}>Interest Capital (₹)</label><input type="number" min="0" value={dailyInterestForm.capital} onChange={e=>setDailyInterestForm(s=>({...s,capital:e.target.value}))} style={input}/></div>
               <div><label style={{color:C.muted,fontSize:11,display:"block",marginBottom:5}}>Yearly Interest (%)</label><input type="number" min="0" step="0.01" value={dailyInterestForm.annualRate} onChange={e=>setDailyInterestForm(s=>({...s,annualRate:e.target.value}))} style={input}/></div>
-              <button disabled={dailyInterestSaving} style={{...btn(C.purple),opacity:dailyInterestSaving?.6:1,height:38}} onClick={saveDailyInterestSetting}>{dailyInterestSaving?"Saving...":"Activate"}</button>
+              <div><label style={{color:C.muted,fontSize:11,display:"block",marginBottom:5}}>Effective From</label><input type="date" max={interestTodayIST()} value={dailyInterestForm.effectiveFrom} onChange={e=>setDailyInterestForm(s=>({...s,effectiveFrom:e.target.value}))} style={input}/></div>
+              <div style={{display:"flex",gap:6}}><button disabled={dailyInterestSaving} style={{...btn(C.purple),opacity:dailyInterestSaving?.6:1,height:38,whiteSpace:"nowrap"}} onClick={saveDailyInterestSetting}>{dailyInterestSaving?"Saving...":dailyInterestEditClientId?"Save Change":"Activate"}</button>{dailyInterestEditClientId&&<button disabled={dailyInterestSaving} style={{...btn(C.muted),height:38}} onClick={cancelDailyInterestEdit}>Cancel</button>}</div>
             </div>
-            {(state.dailyInterestSettings||[]).some(s=>s.active)&&<div style={{marginTop:16,overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",fontSize:12}}><thead><tr>{["Client","Capital","Yearly Rate","Per Day","Started","Action"].map(h=><th key={h} style={{textAlign:"left",padding:"7px 9px",color:C.muted,borderBottom:`1px solid ${C.border}`}}>{h}</th>)}</tr></thead><tbody>{state.dailyInterestSettings.filter(s=>s.active).map(s=><tr key={s.id}><td style={{padding:"9px",color:C.text}}>{s.clientName} ({s.clientId})</td><td style={{padding:"9px",color:C.text}}>{formatINR(s.capital)}</td><td style={{padding:"9px",color:C.purple,fontWeight:700}}>{Number(s.annualRate)}%</td><td style={{padding:"9px",color:C.yellow,fontWeight:700}}>{formatINR(s.dailyAmount)}</td><td style={{padding:"9px",color:C.muted}}>{s.effectiveFrom}</td><td style={{padding:"9px"}}><button style={{...btn(C.red),padding:"5px 9px"}} onClick={()=>pauseDailyInterest(s.clientId)}>Stop</button></td></tr>)}</tbody></table></div>}
+            {(state.dailyInterestSettings||[]).some(s=>s.active)&&<div style={{marginTop:16,overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",fontSize:12}}><thead><tr>{["Client","Capital","Yearly Rate","Per Day","Effective From","Action"].map(h=><th key={h} style={{textAlign:"left",padding:"7px 9px",color:C.muted,borderBottom:`1px solid ${C.border}`}}>{h}</th>)}</tr></thead><tbody>{state.dailyInterestSettings.filter(s=>s.active).map(s=><tr key={s.id}><td style={{padding:"9px",color:C.text}}>{s.clientName} ({s.clientId})</td><td style={{padding:"9px",color:C.text}}>{formatINR(s.capital)}</td><td style={{padding:"9px",color:C.purple,fontWeight:700}}>{Number(s.annualRate)}%</td><td style={{padding:"9px",color:C.yellow,fontWeight:700}}>{formatINR(s.dailyAmount)}</td><td style={{padding:"9px",color:C.muted}}>{s.effectiveFrom}</td><td style={{padding:"9px",display:"flex",gap:6}}><button style={{...btn(C.accent),padding:"5px 9px"}} onClick={()=>editDailyInterest(s)}>Edit Capital</button><button style={{...btn(C.red),padding:"5px 9px"}} onClick={()=>pauseDailyInterest(s.clientId)}>Stop</button></td></tr>)}</tbody></table></div>}
           </div>
 
           <div style={{...card,marginBottom:20,borderLeft:`3px solid ${C.accent}`}}>
