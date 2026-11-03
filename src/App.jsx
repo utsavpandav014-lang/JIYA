@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef, useMemo, Fragment } from "react";
-import { accountTypeLabel, calculateAllocationAmount, calculateOwnershipPct, validateAllocationChange, validateClientCapital, validateInvestorAllocation } from "./investorModel.js";
+import { accountTypeLabel, allocationEffectiveDateIso, calculateAllocationAmount, calculateOwnershipPct, validateAllocationChange, validateClientCapital, validateInvestorAllocation } from "./investorModel.js";
 import { buildCarryForwardPreview, verifyCarryForwardPairs } from "./monthEndCarryForward.js";
 import { closedPositionSlicesForMonth, closedPositionSlicesInFilter, isCarryForwardTrade, openPositionMtm } from "./monthPnlAttribution.js";
 import { daysRemainingInMonth, targetTrackerState } from "./targetTracker.js";
@@ -1217,6 +1217,7 @@ export default function BackOffice() {
   const [positionRowPages,setPositionRowPages]=useState({});
   const [pnlClientPage,setPnlClientPage]=useState(1);
   const [pnlRowPages,setPnlRowPages]=useState({});
+  const [pnlContractSearches,setPnlContractSearches]=useState({});
   const [notification,  setNotification]  = useState(null);
   const [bells,         setBells]         = useState(() => {
     try { return JSON.parse(localStorage.getItem("jiya_bells") || "[]"); } catch(e) { return []; }
@@ -2750,6 +2751,7 @@ export default function BackOffice() {
   // Investor allocations are an economic layer only. They never write to trades or invoke FIFO.
   const [newAllocation, setNewAllocation] = useState({ investorClientId:"", strategyClientId:"", allocatedAmount:"", effectiveFrom:"", reason:"" });
   const [editAllocation, setEditAllocation] = useState(null);
+  const [removeAllocation, setRemoveAllocation] = useState(null);
   const [clientTypeFilter, setClientTypeFilter] = useState("trading");
   const activeAllocationRows = (state.investorAllocations || []).filter(a => a.status !== "closed" && !a.effectiveTo);
   const beginAdditionalStrategy = (investorClientId) => {
@@ -2789,17 +2791,33 @@ export default function BackOffice() {
     const allocatedAmount = editAllocation.inputMode === "percentage"
       ? calculateAllocationAmount(editAllocation.value, strategy?.monthlyStrategyCapital)
       : Number(editAllocation.value);
+    const effectiveFromIso = allocationEffectiveDateIso(editAllocation.effectiveFrom);
     const investorOtherAllocated = activeAllocationRows.filter(a=>a.id!==original?.id && a.investorClientId===investor?.id).reduce((sum,a)=>sum+Number(a.allocatedAmount||0),0);
     const strategyOtherAllocated = activeAllocationRows.filter(a=>a.id!==original?.id && a.strategyClientId===strategy?.id).reduce((sum,a)=>sum+Number(a.allocatedAmount||0),0);
-    const errors = validateAllocationChange({allocatedAmount,effectiveFrom:editAllocation.effectiveFrom,reason:editAllocation.reason,originalEffectiveFrom:original?.effectiveFrom,investorDeposit:investor?.depositAmount,investorOtherAllocated,strategyCapital:strategy?.monthlyStrategyCapital,strategyOtherAllocated});
+    const errors = validateAllocationChange({allocatedAmount,effectiveFrom:effectiveFromIso,reason:editAllocation.reason,originalEffectiveFrom:original?.effectiveFrom,investorDeposit:investor?.depositAmount,investorOtherAllocated,strategyCapital:strategy?.monthlyStrategyCapital,strategyOtherAllocated});
     if (errors.length) return notify(errors[0], "error");
     try {
-      const result = await withSync(()=>sb.rpc("modify_investor_allocation",{p_user:auth.loginUser,p_password:auth.loginSecret,p_allocation_id:original.id,p_allocated_amount:allocatedAmount,p_effective_from:new Date(editAllocation.effectiveFrom).toISOString(),p_reason:editAllocation.reason.trim()}));
+      const result = await withSync(()=>sb.rpc("modify_investor_allocation",{p_user:auth.loginUser,p_password:auth.loginSecret,p_allocation_id:original.id,p_allocated_amount:allocatedAmount,p_effective_from:effectiveFromIso,p_reason:editAllocation.reason.trim()}));
       if (!result?.previous?.id || !result?.current?.id) throw new Error("Allocation change was not confirmed by the database");
       setState(s=>({...s,investorAllocations:[result.current,...(s.investorAllocations||[]).map(a=>a.id===result.previous.id?result.previous:a)]}));
       setEditAllocation(null);
-      notify(`Allocation changed from ${new Date(result.current.effectiveFrom).toLocaleString("en-IN")}. Earlier P&L remains unchanged.`);
+      notify(`Allocation changed from the start of ${new Date(result.current.effectiveFrom).toLocaleDateString("en-IN",{timeZone:"Asia/Kolkata"})}. All calculations from that date were revised; earlier P&L remains unchanged.`);
     } catch (error) { notify(`Allocation change failed: ${error.message}`, "error"); }
+  };
+
+  const deleteInvestorAllocation = async mode => {
+    const allocation = (state.investorAllocations||[]).find(a=>a.id===removeAllocation?.id);
+    if (!allocation) return setRemoveAllocation(null);
+    const today = new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Kolkata",year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date());
+    const cutoffDate = mode==="month" ? `${today.slice(0,7)}-01` : today;
+    const cutoffIso = allocationEffectiveDateIso(cutoffDate);
+    try {
+      const result = await withSync(()=>sb.rpc("delete_investor_allocation",{p_user:auth.loginUser,p_password:auth.loginSecret,p_allocation_id:allocation.id,p_effective_to:cutoffIso}));
+      if (result?.deletedId!==allocation.id && result?.closed?.id!==allocation.id) throw new Error("Strategy removal was not confirmed by the database");
+      setState(s=>({...s,investorAllocations:(s.investorAllocations||[]).filter(a=>a.id!==result.deletedId).map(a=>result.closed?.id===a.id?result.closed:a)}));
+      setRemoveAllocation(null);
+      notify(mode==="month" ? "Strategy removed from the start of this month. This month's allocated P&L was recalculated; previous months remain unchanged." : "Strategy removed from today. Earlier allocated P&L remains unchanged.");
+    } catch (error) { notify(`Allocation deletion failed: ${error.message}`, "error"); }
   };
 
   // ── Admin: Add Ledger Entry ──
@@ -4302,7 +4320,7 @@ export default function BackOffice() {
                   <td style={{padding:9,color:C.text}}>{formatINR(Number(a.allocatedAmount)||0)}</td><td style={{padding:9,color:C.accent}}>{Number(a.ownershipPct||0).toFixed(4)}%</td>
                   <td style={{padding:9,color:C.muted}}>{new Date(a.effectiveFrom).toLocaleString("en-IN")}</td><td style={{padding:9,color:C.muted}}>{a.effectiveTo?new Date(a.effectiveTo).toLocaleString("en-IN"):"Active"}</td>
                   <td style={{padding:9}}><span style={badge(a.ltpSnapshotStatus==="captured"?C.green:C.yellow)}>{a.ltpSnapshotStatus||"pending"}</span></td><td style={{padding:9,color:C.muted}}>{a.reason}</td>
-                  <td style={{padding:9}}>{a.status!=="closed"&&!a.effectiveTo?<button style={{...btn(C.accent),padding:"5px 9px"}} onClick={()=>{const now=new Date();const localNow=new Date(now.getTime()-now.getTimezoneOffset()*60000).toISOString().slice(0,16);setEditAllocation({id:a.id,inputMode:"capital",value:String(a.allocatedAmount),effectiveFrom:localNow,reason:""})}}>Edit</button>:<span style={{color:C.muted}}>History</span>}</td>
+                  <td style={{padding:9}}>{a.status!=="closed"&&!a.effectiveTo?<div style={{display:"flex",gap:6,alignItems:"center"}}><button style={{...btn(C.accent),padding:"5px 9px"}} onClick={()=>{const today=new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Kolkata",year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date());setEditAllocation({id:a.id,inputMode:"capital",value:String(a.allocatedAmount),effectiveFrom:today,reason:""})}}>Edit</button><button style={{...btn(C.red),padding:"5px 9px"}} onClick={()=>setRemoveAllocation({id:a.id})}>Delete</button></div>:<span style={{color:C.muted,fontSize:11}}>History</span>}</td>
                 </tr>)}</tbody>
               </table></div>
               {!state.investorAllocations?.length && <div style={{padding:32,textAlign:"center",color:C.muted}}>No investor allocations created yet.</div>}
@@ -4311,19 +4329,33 @@ export default function BackOffice() {
           {editAllocation&&editingRow&&<div style={{position:"fixed",inset:0,background:"#000b",zIndex:1000,display:"flex",alignItems:"center",justifyContent:"center",padding:18}} onMouseDown={e=>{if(e.target===e.currentTarget)setEditAllocation(null)}}>
             <div style={{...card,width:"min(560px,100%)",maxHeight:"90vh",overflowY:"auto"}}>
               <div style={{display:"flex",justifyContent:"space-between",gap:12,alignItems:"start",marginBottom:18}}><div><h3 style={{color:C.text,margin:"0 0 5px"}}>Change Investor Allocation</h3><div style={{color:C.muted,fontSize:12}}>{editingRow.investorClientId} → {editingRow.strategyClientId}</div></div><button style={btn(C.muted)} onClick={()=>setEditAllocation(null)}>Close</button></div>
-              <div style={{background:C.bg,border:`1px solid ${C.border}`,borderRadius:8,padding:12,marginBottom:14,fontSize:12,color:C.muted}}>The old allocation will end at the selected time. A new period starts at the same time, so all earlier P&amp;L stays unchanged.</div>
+              <div style={{background:C.bg,border:`1px solid ${C.border}`,borderRadius:8,padding:12,marginBottom:14,fontSize:12,color:C.muted}}>The old allocation ends before the selected date. The revised allocation applies from 12:00 AM IST on that date, so the complete selected day and every later calculation are revised. Earlier P&amp;L stays unchanged.</div>
               <label style={{color:C.muted,fontSize:12}}>Change By *</label>
               <div style={{display:"flex",gap:8,margin:"6px 0 14px"}}>{[["capital","Capital (₹)"],["percentage","Percentage (%)"]].map(([mode,label])=><button key={mode} onClick={()=>setEditAllocation(s=>({...s,inputMode:mode,value:mode==="capital"?String(editingAmount):String(editingPct)}))} style={{...btn(editAllocation.inputMode===mode?C.accent:C.muted),flex:1,justifyContent:"center"}}>{label}</button>)}</div>
               <label style={{color:C.muted,fontSize:12}}>{editAllocation.inputMode==="percentage"?"New Ownership Percentage (%) *":"New Shared Capital (₹) *"}</label>
               <input type="number" min="0" step={editAllocation.inputMode==="percentage"?"0.0001":"0.01"} value={editAllocation.value} onChange={e=>setEditAllocation(s=>({...s,value:e.target.value}))} style={{...input,margin:"5px 0 14px"}} />
               <label style={{color:C.muted,fontSize:12}}>Effective From *</label>
-              <input type="datetime-local" value={editAllocation.effectiveFrom} onChange={e=>setEditAllocation(s=>({...s,effectiveFrom:e.target.value}))} style={{...input,margin:"5px 0 14px"}} />
+              <input type="date" value={editAllocation.effectiveFrom} onChange={e=>setEditAllocation(s=>({...s,effectiveFrom:e.target.value}))} style={{...input,margin:"5px 0 5px"}} />
+              <div style={{color:C.muted,fontSize:10,marginBottom:14}}>Example: selecting 01 Nov revises the complete 01 Nov and every date after it. October remains unchanged.</div>
               <label style={{color:C.muted,fontSize:12}}>Reason / Narration *</label>
               <textarea value={editAllocation.reason} onChange={e=>setEditAllocation(s=>({...s,reason:e.target.value}))} style={{...input,margin:"5px 0 14px",minHeight:72,resize:"vertical"}} />
               <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,background:C.bg,border:`1px solid ${C.border}`,borderRadius:8,padding:12,marginBottom:15,fontSize:12}}><div><span style={{color:C.muted}}>New shared capital</span><div style={{color:C.text,fontWeight:700,marginTop:4}}>{formatINR(editingAmount)}</div></div><div><span style={{color:C.muted}}>New ownership</span><div style={{color:C.accent,fontWeight:700,marginTop:4}}>{editingPct.toFixed(4)}%</div></div></div>
               <button style={{...btn(C.green),width:"100%",justifyContent:"center"}} onClick={saveAllocationChange}><Icon name="check" size={14}/> Save Dated Change</button>
             </div>
           </div>}
+          {removeAllocation&&(()=>{const row=(state.investorAllocations||[]).find(a=>a.id===removeAllocation.id);if(!row)return null;const investor=state.clients.find(c=>c.id===row.investorClientId);const strategy=state.clients.find(c=>c.id===row.strategyClientId);return <div style={{position:"fixed",inset:0,background:"#000b",zIndex:1001,display:"flex",alignItems:"center",justifyContent:"center",padding:18}} onMouseDown={e=>{if(e.target===e.currentTarget)setRemoveAllocation(null)}}>
+            <div style={{...card,width:"min(520px,100%)"}}>
+              <h3 style={{color:C.text,margin:"0 0 8px"}}>Remove Investor Strategy</h3>
+              <div style={{color:C.muted,fontSize:12,marginBottom:16}}>{investor?.name||row.investorClientId} → {strategy?.name||row.strategyClientId}</div>
+              <div style={{background:C.bg,border:`1px solid ${C.border}`,borderRadius:8,padding:12,color:C.text,fontSize:13,marginBottom:16}}>From when would you like to remove this strategy?</div>
+              <div style={{display:"grid",gap:9}}>
+                <button style={{...btn(C.red),justifyContent:"center",padding:11}} onClick={()=>deleteInvestorAllocation("today")}><b>From Today</b> — keep all P&amp;L before today</button>
+                <button style={{...btn(C.yellow),justifyContent:"center",padding:11}} onClick={()=>deleteInvestorAllocation("month")}><b>From Start of This Month</b> — remove this strategy's current-month P&amp;L only</button>
+                <button style={{...btn(C.muted),justifyContent:"center",padding:11}} onClick={()=>setRemoveAllocation(null)}>Cancel</button>
+              </div>
+              <div style={{color:C.muted,fontSize:10,marginTop:12}}>Previous months remain unchanged in both options. Trades and FIFO are not modified.</div>
+            </div>
+          </div>})()}
         </div>
       );
     }
@@ -5301,6 +5333,20 @@ export default function BackOffice() {
         }
         return true;
       };
+      const downloadClosedContracts = (client, rows) => {
+        if (pnlDateMode!=="month") return notify("Select Specific Month before downloading closed contracts.","error");
+        const safeCsv = value => `"${String(value??"").replace(/"/g,'""')}"`;
+        const total = rows.reduce((sum,row)=>sum+Number(row.totalPnl||0),0);
+        const csv = [
+          ["Client Code","Client Name","Month","Contract","Gross P&L"],
+          ...rows.map(row=>[client.id,client.name,pnlMonth,row.contract,Number(row.totalPnl||0).toFixed(2)]),
+          [client.id,client.name,pnlMonth,"TOTAL",total.toFixed(2)],
+        ].map(row=>row.map(safeCsv).join(",")).join("\r\n");
+        const blob = new Blob(["\ufeff"+csv],{type:"text/csv;charset=utf-8"});
+        const url = URL.createObjectURL(blob), link=document.createElement("a");
+        link.href=url;link.download=`closed_contracts_${client.id}_${pnlMonth}.csv`;link.click();
+        setTimeout(()=>URL.revokeObjectURL(url),0);
+      };
 
       return (
         <div>
@@ -5444,8 +5490,11 @@ export default function BackOffice() {
                 .map(row=>({...row,totalPnl:+row.totalPnl.toFixed(2)}))
                 .sort((a,b)=>a.contract.localeCompare(b.contract));
               const investorClosedKey=`${client.id}:investor-contracts:${pnlDateMode}:${pnlMonth}:${pnlDateFrom}:${pnlDateTo}`;
-              const safeInvestorClosedPage=Math.min(pnlRowPages[investorClosedKey]||1,Math.max(1,Math.ceil(investorClosed.length/25)));
-              const pagedInvestorClosed=investorClosed.slice((safeInvestorClosedPage-1)*25,safeInvestorClosedPage*25);
+              const investorContractQuery=String(pnlContractSearches[investorClosedKey]||"").trim().toUpperCase();
+              const searchedInvestorClosed=investorContractQuery?investorClosed.filter(row=>String(row.contract||"").toUpperCase().endsWith(investorContractQuery)):investorClosed;
+              const searchedInvestorClosedTotal=searchedInvestorClosed.reduce((sum,row)=>sum+Number(row.totalPnl||0),0);
+              const safeInvestorClosedPage=Math.min(pnlRowPages[investorClosedKey]||1,Math.max(1,Math.ceil(searchedInvestorClosed.length/25)));
+              const pagedInvestorClosed=searchedInvestorClosed.slice((safeInvestorClosedPage-1)*25,safeInvestorClosedPage*25);
               return (
                 <div key={client.id} style={{ ...card, marginBottom:24 }}>
                   {isAdmin && <div style={{ color:C.accent, fontWeight:700, fontSize:15, marginBottom:16 }}>
@@ -5475,14 +5524,19 @@ export default function BackOffice() {
                     <summary style={{color:C.muted,fontSize:12,cursor:"pointer",padding:"8px 0",userSelect:"none"}}>
                       📋 View closed contracts ({investorClosed.length})
                     </summary>
+                    <div style={{display:"flex",justifyContent:"space-between",gap:10,alignItems:"center",flexWrap:"wrap",margin:"8px 0 10px"}}>
+                      <input value={pnlContractSearches[investorClosedKey]||""} onChange={e=>{setPnlContractSearches(s=>({...s,[investorClosedKey]:e.target.value}));setPnlRowPages(p=>({...p,[investorClosedKey]:1}));}} placeholder="Search expiry code, e.g. 27OCT2026" style={{...input,maxWidth:390}}/>
+                      <button onClick={()=>downloadClosedContracts(client,investorClosed)} style={{...btn(C.accent),padding:"8px 12px"}}>↓ Download Closed Contracts</button>
+                    </div>
                     <table style={{width:"100%",borderCollapse:"collapse",fontSize:12,marginTop:10}}>
                       <thead><tr>{["Contract","Gross P&L"].map(h=><th key={h} style={{textAlign:"left",padding:"6px 12px",color:C.muted,borderBottom:`1px solid ${C.border}`}}>{h}</th>)}</tr></thead>
                       <tbody>{pagedInvestorClosed.map(row=><tr key={row.contract} style={{borderBottom:`1px solid ${C.border}11`}}>
                         <td style={{padding:"8px 12px",color:C.accent}}>{row.contract}</td>
                         <td style={{padding:"8px 12px",color:row.totalPnl>=0?C.green:C.red,fontWeight:600}}>₹{row.totalPnl.toFixed(2)}</td>
                       </tr>)}</tbody>
+                      <tfoot><tr style={{borderTop:`2px solid ${C.border}`}}><td style={{padding:"9px 12px",color:C.text,fontWeight:800}}>FILTERED TOTAL ({searchedInvestorClosed.length})</td><td style={{padding:"9px 12px",color:searchedInvestorClosedTotal>=0?C.green:C.red,fontWeight:800}}>{formatINR(searchedInvestorClosedTotal)}</td></tr></tfoot>
                     </table>
-                    <PaginationControls page={safeInvestorClosedPage} total={investorClosed.length} pageSize={25} onChange={next=>setPnlRowPages(p=>({...p,[investorClosedKey]:next}))} C={C} label="contracts"/>
+                    <PaginationControls page={safeInvestorClosedPage} total={searchedInvestorClosed.length} pageSize={25} onChange={next=>setPnlRowPages(p=>({...p,[investorClosedKey]:next}))} C={C} label="contracts"/>
                   </details>}
                   {investorClosed.length===0 && <div style={{color:C.muted,fontSize:13,marginTop:16}}>No closed positions yet.</div>}
                 </div>
@@ -5525,8 +5579,11 @@ export default function BackOffice() {
             const safeMonthPage=Math.min(pnlRowPages[monthPageKey]||1,Math.max(1,Math.ceil(allMonths.length/12)));
             const pagedMonths=allMonths.slice((safeMonthPage-1)*12,safeMonthPage*12);
             const closedPageKey=`${client.id}:contracts:${pnlDateMode}:${pnlMonth}:${pnlDateFrom}:${pnlDateTo}`;
-            const safeClosedPage=Math.min(pnlRowPages[closedPageKey]||1,Math.max(1,Math.ceil(filteredClosed.length/25)));
-            const pagedFilteredClosed=filteredClosed.slice((safeClosedPage-1)*25,safeClosedPage*25);
+            const contractQuery=String(pnlContractSearches[closedPageKey]||"").trim().toUpperCase();
+            const searchedClosed=contractQuery?filteredClosed.filter(row=>String(row.contract||"").toUpperCase().endsWith(contractQuery)):filteredClosed;
+            const searchedClosedTotal=searchedClosed.reduce((sum,row)=>sum+Number(row.totalPnl||0),0);
+            const safeClosedPage=Math.min(pnlRowPages[closedPageKey]||1,Math.max(1,Math.ceil(searchedClosed.length/25)));
+            const pagedFilteredClosed=searchedClosed.slice((safeClosedPage-1)*25,safeClosedPage*25);
 
             return (
               <div key={client.id} style={{ ...card, marginBottom:24 }}>
@@ -5688,6 +5745,10 @@ export default function BackOffice() {
                     <summary style={{ color:C.muted, fontSize:12, cursor:"pointer", padding:"8px 0", userSelect:"none" }}>
                       📋 View closed contracts ({filteredClosed.length})
                     </summary>
+                    <div style={{display:"flex",justifyContent:"space-between",gap:10,alignItems:"center",flexWrap:"wrap",margin:"8px 0 10px"}}>
+                      <input value={pnlContractSearches[closedPageKey]||""} onChange={e=>{setPnlContractSearches(s=>({...s,[closedPageKey]:e.target.value}));setPnlRowPages(p=>({...p,[closedPageKey]:1}));}} placeholder="Search expiry code, e.g. 27OCT2026" style={{...input,maxWidth:390}}/>
+                      <button onClick={()=>downloadClosedContracts(client,closedPositionSlicesForMonth(closed,pnlMonth))} style={{...btn(C.accent),padding:"8px 12px"}}>↓ Download Closed Contracts</button>
+                    </div>
                     <table style={{ width:"100%", borderCollapse:"collapse", fontSize:12, marginTop:10 }}>
                       <thead>
                         <tr>{["Contract","Gross P&L"].map(h=>(
@@ -5702,8 +5763,9 @@ export default function BackOffice() {
                           </tr>
                         ))}
                       </tbody>
+                      <tfoot><tr style={{borderTop:`2px solid ${C.border}`}}><td style={{padding:"9px 12px",color:C.text,fontWeight:800}}>FILTERED TOTAL ({searchedClosed.length})</td><td style={{padding:"9px 12px",color:searchedClosedTotal>=0?C.green:C.red,fontWeight:800}}>{formatINR(searchedClosedTotal)}</td></tr></tfoot>
                     </table>
-                    <PaginationControls page={safeClosedPage} total={filteredClosed.length} pageSize={25} onChange={next=>setPnlRowPages(p=>({...p,[closedPageKey]:next}))} C={C} label="contracts"/>
+                    <PaginationControls page={safeClosedPage} total={searchedClosed.length} pageSize={25} onChange={next=>setPnlRowPages(p=>({...p,[closedPageKey]:next}))} C={C} label="contracts"/>
                   </details>
                 )}
 

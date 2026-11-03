@@ -29,3 +29,17 @@ test("does not guess mid-month P&L without an LTP snapshot", () => {
   assert.equal(result.pendingCount, 1);
   assert.equal(result.complete, false);
 });
+
+test("revises the full month when ownership changes from the first day", () => {
+  const result = investorPnlForMonth({
+    investorId:"I1", yearMonth:"2026-11",
+    allocations:[
+      {investorClientId:"I1",strategyClientId:"A",ownershipPct:20,effectiveFrom:"2026-10-01T03:45:00Z",effectiveTo:"2026-10-31T18:30:00Z",status:"closed"},
+      {investorClientId:"I1",strategyClientId:"A",ownershipPct:30,effectiveFrom:"2026-10-31T18:30:00Z",effectiveTo:null,status:"active"},
+    ],
+    strategyPnl:()=>10000,
+  });
+  assert.equal(result.pnl,3000);
+  assert.equal(result.pendingCount,0);
+  assert.equal(result.complete,true);
+});

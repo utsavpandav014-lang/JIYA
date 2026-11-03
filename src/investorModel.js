@@ -32,6 +32,16 @@ export function calculateAllocationAmount(ownershipPct, strategyCapital) {
   return normalizeMoney(capital * percentage / 100);
 }
 
+// Investor allocation edits are day-effective business changes. Converting the
+// chosen date explicitly to midnight IST prevents JavaScript's date-only UTC
+// parsing from moving the economic start to 05:30 IST.
+export function allocationEffectiveDateIso(value) {
+  const date = String(value || "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return "";
+  const parsed = new Date(`${date}T00:00:00+05:30`);
+  return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : "";
+}
+
 export function validateAllocationChange({ allocatedAmount, effectiveFrom, reason, originalEffectiveFrom, investorDeposit, investorOtherAllocated = 0, strategyCapital, strategyOtherAllocated = 0, now = new Date() }) {
   const errors = [];
   const amount = normalizeMoney(allocatedAmount), deposit = normalizeMoney(investorDeposit), capital = normalizeMoney(strategyCapital);

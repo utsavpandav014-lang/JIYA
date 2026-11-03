@@ -18,7 +18,8 @@ export function investorPnlForMonth({ investorId, yearMonth, allocations = [], s
     if (allocation.investorClientId !== investorId || allocation.status === "cancelled") return false;
     const starts = new Date(allocation.effectiveFrom).getTime();
     const ends = allocation.effectiveTo ? new Date(allocation.effectiveTo).getTime() : Infinity;
-    return Number.isFinite(starts) && starts <= monthEnd && ends >= marketOpen;
+    // Period end is exclusive everywhere else in the allocation model.
+    return Number.isFinite(starts) && starts <= monthEnd && ends > marketOpen;
   });
 
   let pnl = 0;

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { calculateAllocationAmount, calculateOwnershipPct, getActiveAllocations, validateAllocationChange, validateClientCapital, validateInvestorAllocation } from "./investorModel.js";
+import { allocationEffectiveDateIso, calculateAllocationAmount, calculateOwnershipPct, getActiveAllocations, validateAllocationChange, validateClientCapital, validateInvestorAllocation } from "./investorModel.js";
 
 test("calculates ownership from rupees", () => assert.equal(calculateOwnershipPct(2_000_000, 5_000_000), 40));
 test("excludes adhoc deposit from ownership and cash-capital validation", () => {
@@ -34,6 +34,10 @@ test("preserves timestamped periods", () => {
 test("converts an entered ownership percentage into shared capital", () => {
   assert.equal(calculateAllocationAmount(25, 6_300_000), 1_575_000);
   assert.equal(calculateAllocationAmount(0, 6_300_000), 0);
+});
+test("makes a dated allocation change effective from midnight IST", () => {
+  assert.equal(allocationEffectiveDateIso("2026-11-01"), "2026-10-31T18:30:00.000Z");
+  assert.equal(allocationEffectiveDateIso(""), "");
 });
 test("validates a dated allocation replacement without rewriting its earlier period", () => {
   const valid = validateAllocationChange({allocatedAmount:300000,effectiveFrom:"2026-09-10T10:00:00Z",originalEffectiveFrom:"2026-09-01T10:00:00Z",reason:"Capital reduced",investorDeposit:500000,investorOtherAllocated:100000,strategyCapital:1000000,strategyOtherAllocated:600000,now:"2026-09-12T10:00:00Z"});
